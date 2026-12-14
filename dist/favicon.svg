@@ -1,10 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <circle cx="32" cy="32" r="30" fill="#f6f1e7" stroke="#8a7a52" stroke-width="2"/>
-  <circle cx="32" cy="32" r="22" fill="none" stroke="#b7a878" stroke-width="1"/>
-  <g stroke="#3d3423" stroke-width="2" stroke-linecap="round">
-    <line x1="32" y1="32" x2="32" y2="22" transform="rotate(90 32 32)"/>
-    <line x1="32" y1="32" x2="32" y2="20" transform="rotate(270 32 32)"/>
-  </g>
-  <circle cx="32" cy="32" r="6" fill="#fff" stroke="#3d3423" stroke-width="2"/>
-  <path d="M32 32a6 6 0 0 1 0-6z" fill="#3d3423"/>
+  <defs><radialGradient id="b"><stop stop-color="#163c59"/><stop offset="1" stop-color="#040c19"/></radialGradient><filter id="g"><feGaussianBlur stdDeviation=".65" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#b)" stroke="#6299b6" stroke-width=".8"/>
+  <g fill="none" stroke="#82c5e5" filter="url(#g)"><circle cx="32" cy="32" r="24" stroke-width=".8"/><circle cx="32" cy="32" r="18" stroke-width=".4" stroke-dasharray="1 2"/><path d="M32 6v8m0 36v8M6 32h8m36 0h8M13.6 13.6l5.7 5.7m25.4 25.4 5.7 5.7m0-37.1-5.7 5.7m-25.4 25.4-5.7 5.7" stroke-width=".7"/><path d="m32 18 14 14-14 14-14-14Z" stroke-width="1"/></g>
+  <text x="32" y="38" text-anchor="middle" fill="#d9f1fc" font-family="serif" font-weight="700" font-size="18">奇</text>
 </svg>

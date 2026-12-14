@@ -11,10 +11,10 @@ export const SANS = `"PingFang TC","Noto Sans TC","Noto Sans CJK TC","Microsoft 
 export type Tone = "cyan" | "indigo" | "warm" | "dim";
 
 const TONES: Record<Tone, { core: number[]; glow: number[] }> = {
-  cyan: { core: [226, 240, 255], glow: [64, 136, 255] },
-  indigo: { core: [208, 214, 255], glow: [112, 92, 255] },
-  warm: { core: [255, 236, 224], glow: [255, 124, 92] },
-  dim: { core: [158, 190, 245], glow: [40, 92, 214] },
+  cyan: { core: [221, 249, 255], glow: [47, 180, 225] },
+  indigo: { core: [141, 169, 187], glow: [43, 79, 104] },
+  warm: { core: [255, 237, 199], glow: [218, 166, 92] },
+  dim: { core: [104, 149, 172], glow: [25, 80, 112] },
 };
 
 /** 貼圖解析度：每「單位」幾個像素 */
@@ -52,14 +52,14 @@ export function glyph(ch: string, size: number, tone: Tone): Sprite {
     const cx = px / 2;
     const cy = px / 2;
     // 最外層超寬光暈（柔光擴散，像被藍光淹沒）
-    ctx.shadowColor = rgba(t.glow, 0.6);
-    ctx.fillStyle = rgba(t.glow, 0.4);
-    ctx.shadowBlur = size * S * 0.8;
+    ctx.shadowColor = rgba(t.glow, tone === "indigo" || tone === "dim" ? 0.18 : 0.6);
+    ctx.fillStyle = rgba(t.glow, tone === "indigo" || tone === "dim" ? 0.15 : 0.4);
+    ctx.shadowBlur = size * S * 0.48;
     ctx.fillText(ch, cx, cy);
     // 外層寬光暈
-    ctx.shadowColor = rgba(t.glow, 0.95);
-    ctx.fillStyle = rgba(t.glow, 0.9);
-    ctx.shadowBlur = size * S * 0.62;
+    ctx.shadowColor = rgba(t.glow, tone === "indigo" || tone === "dim" ? 0.25 : 0.95);
+    ctx.fillStyle = rgba(t.glow, tone === "indigo" || tone === "dim" ? 0.3 : 0.9);
+    ctx.shadowBlur = size * S * 0.34;
     ctx.fillText(ch, cx, cy);
     ctx.fillText(ch, cx, cy);
     // 中層亮暈

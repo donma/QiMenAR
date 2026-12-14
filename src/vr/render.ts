@@ -1,33 +1,34 @@
 /**
- * 偽 VR 八宅盤渲染器（Canvas 2D，自帶透視投影；不依賴 WebGL）。
+ * 奇門時空羅盤渲染器（Canvas 2D，自帶透視投影；不依賴 WebGL）。
  *
- * 視角是第一人稱：你站在羅盤中央，腳下與四周是發光的霓虹八宅盤。
- * 配色：青藍霓虹＋白熱字芯；吉方亮青、凶方深靛並帶一點暖色邊光。
- * 文字圈（由內而外）：卦名、八星名（含方位與吉凶）、十二地支、二十四山。
+ * 視角是第一人稱：你站在羅盤中央，腳下與四周是發光的八宮奇門盤。
+ * 配色：黑曜石底、冰青主光與少量香檳金；正對宮位提亮，其餘保留暗色輪廓。
+ * 文字圈（由內而外）：卦名、八門／九星／天地盤干、十二地支、二十四山、節氣。
  * 發光使用加法混色；字用預烘焙的發光貼圖（glyphs.ts）以維持效能。
  *
  * 特效（fx）：2＝完整（掃描光束、擴散波紋、流光、光塵），1＝掃描與波紋，0＝靜態。
  * 特效只是裝飾：文字圈的方位位置永遠固定在真實方位上，不隨特效旋轉。
  * 誠實：地板是「假設手機離地 1.4 公尺」的虛擬平面，不是偵測到的真實地板。
  */
-import { PALACES, STARS, isGoodStar, type DirectionDeg, type StarKey } from "../domain/bazhai/bazhai";
-import { KUA_NUMERAL, KUA_TABLE } from "../domain/bazhai/mingGua";
+import type { AnalysisResult } from "../domain/analysis/eventProfiles";
+import type { Chart } from "../domain/qimen/types";
+import { PALACES, type DirectionDeg } from "../domain/bazhai/bazhai";
+import { DIRECTION_LABEL, assessmentFor, palaceFor, primaryName } from "../app/qimenView";
 import { shortestAngleDiff } from "../domain/compass/heading";
-import { clipNear, dirVector, focalPx, toCamera, worldPoint, type Basis, type Vec3 } from "./math";
+import { clipNear, compositionFocalPx, dirVector, toCamera, worldPoint, type Basis, type Vec3 } from "./math";
 import { drawGlyph, drawGlyphPx, glyph, type Tone } from "./glyphs";
 import { ringBranches, ringMountains, ringSolarTerms } from "./rings";
-import { STAR_SHORT } from "../app/starText";
 
 export const CAM_HEIGHT = 1.4;
 export const R_IN = 0.9;
 export const R_OUT = 3.55;
 const NEAR = 0.05;
 
-const CORE = [222, 236, 255];
-const CYAN = [84, 152, 255];
-const BLUE = [38, 98, 255];
-const INDIGO = [104, 84, 242];
-const WARM = [255, 122, 92];
+const CORE = [220, 246, 255];
+const CYAN = [65, 192, 232];
+const BLUE = [24, 100, 181];
+const INDIGO = [67, 91, 137];
+const WARM = [220, 166, 103];
 
 const rgba = (c: number[], a: number): string => `rgba(${c[0]},${c[1]},${c[2]},${Math.max(0, Math.min(1, a))})`;
 const clamp01 = (v: number): number => Math.max(0, Math.min(1, v));
@@ -36,7 +37,8 @@ const easeOut = (t: number): number => 1 - Math.pow(1 - t, 3);
 export interface RenderState {
   basis: Basis;
   fovLongDeg: number;
-  wheel: Record<DirectionDeg, StarKey> | null;
+  chart: Chart;
+  analysis: AnalysisResult;
   /** 鏡頭水平朝向（決定地板文字的翻轉方向） */
   facingAz: number;
   /** 各扇區亮度（0–1，由 scene 緩動） */
@@ -44,12 +46,13 @@ export interface RenderState {
   selectedSector: DirectionDeg | null;
   /** 方位不可信：整體降低亮度 */
   dim: boolean;
-  /** 開場點亮進度（0–1） */
+  /** 開場點亮進度（0–1）；中心先亮、八宮隨後展開 */
   appear: number;
   /** 動畫時間（秒） */
   time: number;
   /** 特效等級：2 完整、1 精簡、0 靜態 */
   fx: 0 | 1 | 2;
+  preview: boolean;
 }
 
 type P2 = [number, number];
@@ -65,16 +68,19 @@ const MOTES = Array.from({ length: 40 }, (_, i) => {
 
 export function drawVR(ctx: CanvasRenderingContext2D, W: number, H: number, s: RenderState): void {
   const k = Math.min(W, H) / 390;
-  const f = focalPx(W, H, s.fovLongDeg);
+  // 桌機沒有手機的直立視野：預覽時以較長焦段收進更多盤面，實機 AR 維持原透視
+  // 直式手機以寬度限制主盤，避免長螢幕把八宮推出可視區
+  const f = compositionFocalPx(W, H, s.fovLongDeg, s.preview);
   const cx = W / 2;
-  const cy = H / 2;
+  const cy = H * (W > H ? 0.5 : 0.44);
   const b = s.basis;
   const gy = -CAM_HEIGHT;
   const dimMul = s.dim ? 0.55 : 1;
   const ap = clamp01(s.appear);
   const t = s.time;
-  /** 開場由中心向外逐圈點亮 */
+  /** 開場由中心向外逐圈點亮；八門在光環到位後浮現，避免開場整片同時爆亮 */
   const ignite = (r: number): number => clamp01((ap * 1.4 * R_OUT - r) / 0.9);
+  const doorReveal = clamp01((ap - 0.28) / 0.5);
 
   const proj = (p: Vec3): P2 | null => {
     const c = toCamera(b, p);
@@ -122,7 +128,7 @@ export function drawVR(ctx: CanvasRenderingContext2D, W: number, H: number, s: R
   const fitScale = (scale: number, units: number, maxPx: number): number =>
     Math.min(1, (maxPx * k) / Math.max(1e-6, scale * units));
   /** 靠近底部操作列時淡出 */
-  const bottomFade = (y: number): number => clamp01((H * 0.8 - y) / (H * 0.12));
+  const bottomFade = (y: number): number => clamp01(((W > H ? H * 0.98 : H * 0.79) - y) / (H * 0.08));
   /** 掃描光束掠過後的亮度加成（0–0.6） */
   const sweepAt = (az: number): number => {
     if (s.fx < 1) return 0;
@@ -156,7 +162,7 @@ export function drawVR(ctx: CanvasRenderingContext2D, W: number, H: number, s: R
     if (ft && inView(ft)) {
       const sc = fitScale(ft.scale, size * 1.3, maxPx);
       ctx.scale(sc, sc);
-      const a = alpha * (useFade ? bottomFade(ft.y) : 1) * ignite(r) * dimMul;
+      const a = alpha * (useFade ? bottomFade(ft.y) : 1) * ignite(r) * dimMul * (r > 1.8 && r < 2.5 ? doorReveal : 1);
       if (a > 0.01) {
         ctx.globalAlpha *= clamp01(a);
         const chars = [...text];
@@ -188,9 +194,10 @@ export function drawVR(ctx: CanvasRenderingContext2D, W: number, H: number, s: R
   /* ---------- 2. 八個吉凶玻璃扇區 ---------- */
   for (const p of PALACES) {
     const c = p.deg;
-    const star = s.wheel?.[c];
-    if (!star) continue;
-    const good = isGoodStar(star);
+    const palace = palaceFor(s.chart, c);
+    const assessment = assessmentFor(s.analysis, palace);
+    if (!palace || !assessment) continue;
+    const good = assessment.favorability === "favorable";
     const col = good ? CYAN : INDIGO;
     const gl = s.glow[c] ?? 0;
     const sel = s.selectedSector === c;
@@ -203,7 +210,7 @@ export function drawVR(ctx: CanvasRenderingContext2D, W: number, H: number, s: R
     const poly = projPoly(pts);
     if (!poly) continue;
 
-    const base = (0.1 + 0.2 * gl + (sel ? 0.12 : 0)) * dimMul * ap;
+    const base = (0.055 + 0.22 * gl + (sel ? 0.12 : 0)) * dimMul * ap * doorReveal;
     const pin = proj(worldPoint(c, R_IN, gy));
     const pout = proj(worldPoint(c, R_OUT, gy));
     let fill: string | CanvasGradient = rgba(col, base);
@@ -221,12 +228,12 @@ export function drawVR(ctx: CanvasRenderingContext2D, W: number, H: number, s: R
     ctx.fill();
     // 邊緣：吉＝青白；凶＝一點暖色邊光
     ctx.lineWidth = (1 + 1.2 * gl) * k;
-    ctx.strokeStyle = good ? rgba(CORE, (0.3 + 0.4 * gl + (sel ? 0.35 : 0)) * dimMul * ap) : rgba(WARM, (0.5 + 0.35 * gl + (sel ? 0.3 : 0)) * dimMul * ap);
+    ctx.strokeStyle = good ? rgba(CORE, (0.24 + 0.58 * gl + (sel ? 0.3 : 0)) * dimMul * ap) : rgba(WARM, (0.23 + 0.24 * gl + (sel ? 0.3 : 0)) * dimMul * ap);
     ctx.stroke();
     ctx.save();
     ctx.globalCompositeOperation = "lighter";
     ctx.lineWidth = 5.5 * k;
-    ctx.strokeStyle = good ? rgba(CYAN, (0.08 + 0.2 * gl) * dimMul * ap) : rgba(WARM, (0.1 + 0.22 * gl) * dimMul * ap);
+    ctx.strokeStyle = good ? rgba(CYAN, (0.05 + 0.2 * gl) * dimMul * ap) : rgba(WARM, (0.04 + 0.1 * gl) * dimMul * ap);
     ctx.stroke();
     ctx.restore();
   }
@@ -363,33 +370,34 @@ export function drawVR(ctx: CanvasRenderingContext2D, W: number, H: number, s: R
   /* ---------- 4. 多圈文字（預烘焙發光貼圖；由內而外：卦名、五行洛書、方位吉凶、星名、星意、地支、二十四山、二十四節氣） ---------- */
   ctx.save();
   ctx.globalCompositeOperation = "lighter";
-  // 二十四節氣（最外圈，朝遠方看時可見）
+  // 最外圈節氣與二十四山只保留刻線感；主要資訊不再全部擠在手機小字裡
   for (const m of ringSolarTerms()) {
     const major = m.deg % 45 === 0;
-    placeText(m.deg, 4.12, m.ch, 13, major ? "cyan" : "dim", (major ? 0.85 : 0.6) + sweepAt(m.deg) * 0.4, 36);
+    if (major) placeText(m.deg, 4.12, m.ch, 13, "dim", 0.65 + sweepAt(m.deg) * 0.3, 30);
   }
-  // 二十四山
   for (const m of ringMountains()) {
     const isGua = m.deg % 45 === 0;
-    placeText(m.deg, 3.33, m.ch, 14, isGua ? "cyan" : "dim", (isGua ? 0.9 : 0.7) + sweepAt(m.deg) * 0.5, 40);
+    placeText(m.deg, 3.33, m.ch, 14, isGua ? "dim" : "dim", (isGua ? 0.68 : 0.42) + sweepAt(m.deg) * 0.35, 30);
   }
-  // 十二地支
-  for (const m of ringBranches()) placeText(m.deg, 2.88, m.ch, 17, "cyan", 0.78 + sweepAt(m.deg) * 0.6, 50);
-  // 八星名＋星意＋方位吉凶＋五行洛書＋卦名
+  for (const m of ringBranches()) if (m.deg % 60 === 0) placeText(m.deg, 2.9, m.ch, 15, "dim", 0.64 + sweepAt(m.deg) * 0.35, 32);
+  // 八門是唯一的主字級；正對宮位完整提亮，其他宮位以低亮度保留結構
   for (const p of PALACES) {
     const c = p.deg;
-    const star = s.wheel?.[c];
-    if (!star) continue;
-    const good = isGoodStar(star);
+    const palace = palaceFor(s.chart, c);
+    const assessment = assessmentFor(s.analysis, palace);
+    if (!palace || !assessment) continue;
+    const good = assessment.favorability === "favorable";
     const gl = s.glow[c] ?? 0;
+    const active = gl > 0.24 || s.selectedSector === c;
     const sw = sweepAt(c);
-    const kua = Object.values(KUA_TABLE).find((x) => x.name === p.name);
-    placeText(c, 2.0, STARS[star].name, 34 + 4 * gl, good ? "cyan" : "indigo", 0.9 + 0.1 * gl + sw * 0.4, 110);
-    placeText(c, 2.4, STAR_SHORT[star], 10.5, "dim", 0.8 + sw * 0.3, 34);
-    placeText(c, 1.7, `${p.branch}方`, 13, "dim", 0.82, 40, -0.2);
-    placeText(c, 1.7, good ? "吉" : "凶", 16, good ? "cyan" : "warm", 0.95 + sw * 0.3, 46, 0.32);
-    if (kua) placeText(c, 1.45, `${kua.element}${KUA_NUMERAL[kua.kua]}`, 12, "dim", 0.78, 36);
-    placeText(c, 1.18, p.name, 26, good ? "cyan" : "indigo", 0.88 + 0.12 * gl + sw * 0.4, 64);
+    placeText(c, 1.16, p.name, 23, active ? "cyan" : "dim", 0.52 + 0.43 * gl, 52);
+    placeText(c, 1.43, `${p.shortName}・${palace.id}宮`, 11, "dim", 0.48 + 0.28 * gl, 28);
+    if (active) placeText(c, 1.7, palace.deity ?? "", 12, "dim", 0.88 + sw * 0.15, 34);
+    placeText(c, 2.03, palace.door ?? "", 41 + 5 * gl, active ? good ? "cyan" : "warm" : "indigo", 0.52 + 0.48 * gl + sw * 0.2, 102);
+    placeText(c, 2.39, palace.stars.join(""), active ? 17 : 13, active ? "cyan" : "dim", 0.46 + 0.45 * gl, 44);
+    if (active) placeText(c, 2.64, `天 ${palace.heavenStems.join("")}　地 ${palace.earthStems.join("")}`, 12, "warm", 0.92, 34);
+    placeText(c, 3.0, DIRECTION_LABEL[c], 13, "dim", 0.52 + 0.3 * gl, 32, -0.18);
+    placeText(c, 3.0, assessment.favorability === "favorable" ? "宜" : assessment.favorability === "caution" ? "慎" : assessment.favorability === "mixed" ? "參" : "平", 16, good ? "cyan" : "warm", 0.55 + 0.4 * gl, 36, 0.3);
   }
   ctx.restore();
 
@@ -449,7 +457,7 @@ export function drawVR(ctx: CanvasRenderingContext2D, W: number, H: number, s: R
     for (const p of PALACES) {
       const lit = s.glow[p.deg] ?? 0;
       ctx.shadowColor = rgba(CYAN, 0.95);
-      ctx.shadowBlur = (7 + 9 * lit) * k;
+        ctx.shadowBlur = s.fx < 1 ? 0 : (4 + 7 * lit) * k;
       for (let i = 0; i < 3; i++) {
         const r = 0.65 + (i - 1) * 0.09;
         const h = 0.027;
@@ -497,8 +505,8 @@ export function drawVR(ctx: CanvasRenderingContext2D, W: number, H: number, s: R
 
   for (const p of PALACES) {
     const c = p.deg;
-    const star = s.wheel?.[c];
-    if (!star) continue;
+      const palace = palaceFor(s.chart, c);
+      if (!palace) continue;
     const gl = s.glow[c] ?? 0;
     const ang = (c * Math.PI) / 180;
     const flip = Math.abs(shortestAngleDiff(c, s.facingAz)) > 90;
@@ -628,14 +636,15 @@ export function drawVR(ctx: CanvasRenderingContext2D, W: number, H: number, s: R
 
   for (const p of PALACES) {
     const c = p.deg;
-    const star = s.wheel?.[c];
-    if (!star) continue;
-    const good = isGoodStar(star);
+    const palace = palaceFor(s.chart, c);
+    const assessment = assessmentFor(s.analysis, palace);
+    if (!palace || !assessment) continue;
+    const good = assessment.favorability === "favorable";
     const col = good ? CYAN : INDIGO;
     const gl = s.glow[c] ?? 0;
     const bot = proj(dirVector(c, -3).map((v) => v * 10) as Vec3);
     const top = proj(dirVector(c, 15 + 9 * gl).map((v) => v * 10) as Vec3);
-    if (bot && top) {
+    if (bot && top && gl > 0.05) {
       const g = ctx.createLinearGradient(bot[0], bot[1], top[0], top[1]);
       g.addColorStop(0, rgba(col, 0));
       g.addColorStop(0.3, rgba(good ? CORE : col, (0.55 + 0.4 * gl) * dimMul));
@@ -665,12 +674,13 @@ export function drawVR(ctx: CanvasRenderingContext2D, W: number, H: number, s: R
       ctx.restore();
     }
     const lab = proj(dirVector(c, 11 + 5 * gl).map((v) => v * 10) as Vec3);
+    if (gl < 0.2) continue;
     if (lab && lab[0] > -80 && lab[0] < W + 80) {
       ctx.save();
       ctx.globalCompositeOperation = "lighter";
-      ctx.globalAlpha = clamp01((0.75 + 0.25 * gl) * dimMul * ap);
-      const name = STARS[star].name;
-      const sizePx = (20 + 7 * gl) * k;
+      ctx.globalAlpha = clamp01((0.4 + 0.5 * gl) * dimMul * ap);
+      const name = primaryName(palace);
+      const sizePx = (17 + 5 * gl) * k;
       const chars = [...name];
       chars.forEach((ch, i) =>
         drawGlyphPx(ctx, glyph(ch, 24, good ? "cyan" : "indigo"), lab[0] + (i - (chars.length - 1) / 2) * sizePx * 0.98, lab[1], sizePx * 1.25, 24),

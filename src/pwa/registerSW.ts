@@ -13,7 +13,7 @@ export function registerSWWithUpdatePrompt(): void {
       void update(); // 保險：真的出現 waiting 時立即更新
     },
     onOfflineReady() {
-      console.info("[BaziGFunAR] 離線快取完成，可離線使用");
+      console.info("[QiMenAR] 離線快取完成，可離線使用");
     },
   });
   forceUpdate = update;

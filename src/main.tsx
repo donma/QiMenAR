@@ -5,7 +5,7 @@ import "./styles/base.css";
 import "./styles/ar.css";
 import "./styles/sheets.css";
 
-// 舊版曾快取約 18 MB 的 AI 模型；已移除物件辨識，清掉殘留快取釋放空間
+// 清除參考專案舊版曾使用的 AI 模型快取；奇門 AR 不進行物件辨識
 if ("caches" in window) {
   void caches.delete("bazigfunar-models-v1");
 }

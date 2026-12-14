@@ -11,10 +11,12 @@ import { createCameraManager, type CameraManager } from "../camera/cameraManager
 import { computeCoverCrop } from "../camera/coverCrop";
 import { subscribeOrientation, type OrientationSample } from "../sensors/deviceOrientation";
 import { SectorHysteresis, shortestAngleDiff, normalizeDeg } from "../domain/compass/heading";
-import { PALACES, sectorCenterDeg, type DirectionDeg, type StarKey } from "../domain/bazhai/bazhai";
+import type { AnalysisResult } from "../domain/analysis/eventProfiles";
+import type { Chart } from "../domain/qimen/types";
+import { PALACES, sectorCenterDeg, type DirectionDeg } from "../domain/bazhai/bazhai";
 import {
   azimuthDeg,
-  focalPx,
+  compositionFocalPx,
   orientationBasis,
   rayDirection,
   smoothBasis,
@@ -30,8 +32,10 @@ export interface SceneInput {
   heading: number | null;
   /** 方位不可信（相對方位、精度差、感測中斷）：整體降亮度 */
   dim: boolean;
-  wheel: Record<DirectionDeg, StarKey> | null;
+  chart: Chart | null;
+  analysis: AnalysisResult | null;
   fovLongDeg: number;
+  preview: boolean;
   selectedSector: DirectionDeg | null;
 }
 
@@ -57,7 +61,7 @@ export class VRScene {
   private ctx: CanvasRenderingContext2D;
   private cb: VRSceneCallbacks;
 
-  private input: SceneInput = { heading: null, dim: true, wheel: null, fovLongDeg: 66, selectedSector: null };
+  private input: SceneInput = { heading: null, dim: true, chart: null, analysis: null, fovLongDeg: 66, preview: false, selectedSector: null };
   private sample: OrientationSample | null = null;
   private basis: Basis | null = null;
   private delta = 0;
@@ -167,6 +171,7 @@ export class VRScene {
 
   stopCamera(): void {
     this.cam.stop();
+    this.cam.video?.remove();
   }
 
   /* ---------- 尺寸 ---------- */
@@ -175,7 +180,7 @@ export class VRScene {
     const r = this.host.getBoundingClientRect();
     this.W = Math.max(1, r.width);
     this.H = Math.max(1, r.height);
-    this.dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    this.dpr = Math.min(window.devicePixelRatio || 1, this.fx === 2 ? 1.75 : this.fx === 1 ? 1.4 : 1.15);
     this.canvas.width = Math.round(this.W * this.dpr);
     this.canvas.height = Math.round(this.H * this.dpr);
   }
@@ -184,6 +189,11 @@ export class VRScene {
 
   private computeBasis(): Basis | null {
     const s = this.sample;
+    if (!s || s.alpha === null || s.beta === null || s.gamma === null) {
+      // 無感測資料（桌機預覽）：給定預設俯視角，讓盤面仍可繪製與拖曳
+      if (!this.basis) this.basis = orientationBasis(0, 46, 0);
+      return this.basis;
+    }
     if (!s || s.alpha === null || s.beta === null || s.gamma === null) return null;
     const raw = orientationBasis(s.alpha, s.beta, s.gamma, screenAngle());
     const vertical = Math.abs(raw.f[1]) > NEAR_VERTICAL;
@@ -217,6 +227,7 @@ export class VRScene {
       if (!this.slowSince) this.slowSince = ts;
       else if (ts - this.slowSince > 1500) {
         this.fx = (this.fx - 1) as 0 | 1 | 2;
+        this.resize();
         this.slowSince = ts;
         this.emaDt = 20;
       }
@@ -227,7 +238,7 @@ export class VRScene {
     ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
 
     const b = this.computeBasis();
-    if (!b || !this.input.wheel) return;
+    if (!b || !this.input.chart || !this.input.analysis) return;
 
     const facingAz = azimuthDeg(b.f);
     const vertical = Math.abs(b.f[1]) > NEAR_VERTICAL;
@@ -241,19 +252,20 @@ export class VRScene {
       this.glow[p.deg] = cur + (target - cur) * k;
     }
     // 初次出現：由中心向外逐圈點亮（一次性）
-    this.appear = Math.min(1, this.appear + dt / 1600);
+    this.appear = Math.min(1, this.appear + dt / 1900);
 
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     drawVR(ctx, this.W, this.H, this.snapshot(b, facingAz) as RenderState);
     // 柔光擴散：讓整片藍光暈開（靜態模式省略以節省效能）
-    if (this.fx >= 1) this.bloom.apply(this.canvas, ctx, 0.55);
+    if (this.fx >= 1) this.bloom.apply(this.canvas, ctx, 0.22);
   };
 
   private snapshot(b: Basis, facingAz: number): RenderState {
     return {
       basis: b,
       fovLongDeg: this.input.fovLongDeg,
-      wheel: this.input.wheel,
+      chart: this.input.chart!,
+      analysis: this.input.analysis!,
       facingAz,
       glow: { ...this.glow },
       selectedSector: this.input.selectedSector,
@@ -261,29 +273,48 @@ export class VRScene {
       appear: this.appear,
       time: this.clock,
       fx: this.fx,
+      preview: this.input.preview,
     };
   }
 
   /* ---------- 點擊 ---------- */
 
+  /** 與 render 相同的視角縮放，確保點擊命中的宮位與畫面一致 */
   private onDown = (e: PointerEvent): void => {
     this.down = { x: e.clientX, y: e.clientY, t: performance.now(), id: e.pointerId };
   };
+
+  /** 螢幕座標 → 目前顯示的宮位，供 Canvas 與桌機拖曳層共用 */
+  hitTest(clientX: number, clientY: number): DirectionDeg | null {
+    if (!this.basis || !this.input.chart) return null;
+    const r = this.canvas.getBoundingClientRect();
+    const f = compositionFocalPx(this.W, this.H, this.input.fovLongDeg, this.input.preview);
+    const ray = rayDirection(this.basis, clientX - r.left, clientY - r.top + this.H * (this.W > this.H ? 0 : 0.06), this.W, this.H, f);
+    return sectorCenterDeg(normalizeDeg(azimuthDeg(ray)));
+  }
 
   private onUp = (e: PointerEvent): void => {
     const d = this.down;
     this.down = null;
     if (!d || d.id !== e.pointerId || !this.basis) return;
     if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 10 || performance.now() - d.t > 600) return;
-    const r = this.canvas.getBoundingClientRect();
-    const f = focalPx(this.W, this.H, this.input.fovLongDeg);
-    const ray = rayDirection(this.basis, e.clientX - r.left, e.clientY - r.top, this.W, this.H, f);
-    const az = normalizeDeg(azimuthDeg(ray));
-    const sector = sectorCenterDeg(az);
-    if (sector !== null && this.input.wheel) this.cb.onTapSector(sector);
+    const sector = this.hitTest(e.clientX, e.clientY);
+    if (sector !== null) this.cb.onTapSector(sector);
   };
 
-  /* ---------- 拍照 ---------- */
+  /** 桌機／無感測裝置的拖曳環視：水平改方位、垂直改俯仰。 */
+  previewBy(deltaAz: number, deltaElevation: number): void {
+    const current = this.basis ?? orientationBasis(0, 46, 0);
+    const ce = Math.cos(deltaElevation * Math.PI / 180);
+    const se = Math.sin(deltaElevation * Math.PI / 180);
+    const rotated: Basis = {
+      r: current.r,
+      u: [current.u[0] * ce - current.f[0] * se, current.u[1] * ce - current.f[1] * se, current.u[2] * ce - current.f[2] * se],
+      f: [current.f[0] * ce + current.u[0] * se, current.f[1] * ce + current.u[1] * se, current.f[2] * ce + current.u[2] * se],
+    };
+    this.basis = yawBasis(rotated, deltaAz);
+    this.deltaInit = false;
+  }
 
   /** 擷取可見區畫布（與螢幕 cover 裁切一致） */
   captureFrame(maxEdge = 2048): HTMLCanvasElement | null {
@@ -310,7 +341,7 @@ export class VRScene {
 
   /** 目前這一刻的渲染快照（AR 合成照使用）；沒有姿態資料時為 null */
   captureState(): RenderState | null {
-    if (!this.basis || !this.input.wheel) return null;
+    if (!this.basis || !this.input.chart || !this.input.analysis) return null;
     return this.snapshot(this.basis, azimuthDeg(this.basis.f));
   }
 }

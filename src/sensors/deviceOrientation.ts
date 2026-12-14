@@ -40,8 +40,12 @@ function doeStatic(): DOEStatic | undefined {
 
 export function detectCapabilities(): SensorCapabilities {
   const DOE = doeStatic();
+  // 行動瀏覽器可能沒有在頁面初始化時暴露建構子，但權限請求後仍可提供事件；
+  // 不阻擋這種情況，真正的資料可用性由 useHeading 的 stale 機制判定。
+  const likelyMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+  const hasDeviceOrientation = typeof DOE !== "undefined" || (likelyMobile && "DeviceOrientationEvent" in window);
   return {
-    hasDeviceOrientation: typeof DOE !== "undefined",
+    hasDeviceOrientation,
     hasAbsoluteEvent: "ondeviceorientationabsolute" in window,
     hasRequestPermission: typeof DOE !== "undefined" && typeof DOE.requestPermission === "function",
     isIOS:

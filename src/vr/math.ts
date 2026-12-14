@@ -137,6 +137,19 @@ export function focalPx(W: number, H: number, fovLongDeg: number): number {
   return fv * s;
 }
 
+/**
+ * 手機直式的構圖焦距。原相機焦距以長邊為基準，在 9:19.5 螢幕會把盤面推出畫面；
+ * 這裡以「寬度」為主限制，讓八宮在一般直立手機上完整入鏡，不隨身高比例無限放大。
+ * 僅改變視覺構圖，方位角、姿態與點擊射線仍共用同一焦距，不影響方位引擎。
+ */
+export function compositionFocalPx(W: number, H: number, fovLongDeg: number, preview: boolean): number {
+  if (!preview) return focalPx(W, H, fovLongDeg);
+  const aspect = H / Math.max(1, W);
+  const base = focalPx(W, H, fovLongDeg);
+  if (aspect > 1.25) return Math.min(base * 0.72, W * 1.08);
+  return base * 0.48;
+}
+
 /** 以近平面裁切多邊形（相機空間，Sutherland–Hodgman） */
 export function clipNear(poly: Vec3[], near: number): Vec3[] {
   const out: Vec3[] = [];

@@ -1,37 +1,27 @@
-/**
- * AR 主畫面（偽 VR）：你站在八宅羅盤中央。
- * 頂部人物／方位、中央全螢幕實景＋腳下發光八宅盤、底部人物／快門／設定。
- * 平常沒有任何卡片；點擊某個扇區才從底部滑出該方位的解讀。
- *
- * 資料誠實性：
- * - 相機＋方向感測為 AR 的必要條件（決策 20A），缺任一即顯示停止畫面，非 AR 功能保留。
- * - 盤面以你所站位置為圓心，依手機方位換算；不偵測物件，不宣稱住宅幾何定位。
- * - 鏡頭朝天／地時凍結方位（移植原版規則）；方位不可信時整體降亮度並提示校正。
- */
 import { useCallback, useEffect, useRef, useState } from "react";
-import { KUA_TABLE, kuaTitle, type KuaInfo, type MingGuaResult } from "../domain/bazhai/mingGua";
-import { BOUNDARY_WARN_DEG, PALACES, STARS, isGoodStar, type DirectionDeg, type StarKey } from "../domain/bazhai/bazhai";
+import { BOUNDARY_WARN_DEG, PALACES, type DirectionDeg } from "../domain/bazhai/bazhai";
 import { boundaryDistanceDeg, normalizeDeg } from "../domain/compass/heading";
+import type { Chart } from "../domain/qimen/types";
+import type { AnalysisResult } from "../domain/analysis/eventProfiles";
+import { EVENT_PROFILES } from "../domain/analysis/eventProfiles";
 import { useHeading } from "../sensors/useHeading";
 import { useStableSector } from "../sensors/useStableSector";
 import { requestOrientationPermission, type SensorPermission } from "../sensors/deviceOrientation";
 import { VRScene } from "../vr/scene";
-import { detectionStateOf, floorStatus, floorStatusText } from "../vr/status";
 import { capturePair } from "../capture/capture";
 import { makeCaptureRecord, photoFileName } from "../capture/record";
 import { downloadBlob } from "../export/exporter";
 import { putPhoto, putRecord, uuid, type AppSettings, type Person } from "../storage/storage";
-import { STAR_DESC, STAR_LAYOUT, STAR_SHORT } from "./starText";
 import { BottomSheet } from "./ui";
 import { CalibrationModal, signedOffset } from "./CalibrationModal";
 import { ARStopped, type ARStopReasons } from "./ARStopped";
 import type { SheetKind } from "./types";
+import { DIRECTION_LABEL, DOOR_MEANING, STAR_MEANING, TONE_LABEL, TONE_TEXT, assessmentFor, formatChartTime, palaceFor, primaryName } from "./qimenView";
 
 export interface ARScreenProps {
   person: Person | null;
-  mingGua: MingGuaResult | null;
-  wheel: Record<DirectionDeg, StarKey> | null;
-  kuaInfo: KuaInfo | null;
+  chart: Chart;
+  analysis: AnalysisResult;
   settings: AppSettings;
   updateSettings: (patch: Partial<AppSettings>) => void;
   openSheet: (kind: SheetKind) => void;
@@ -41,496 +31,225 @@ export interface ARScreenProps {
   showToast: (msg: string) => void;
   onCaptureSaved: () => void;
 }
-
 type CameraBlock = NonNullable<ARStopReasons["camera"]>;
 
 export function ARScreen(p: ARScreenProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<VRScene | null>(null);
-  const [camState, setCamState] = useState<string>("idle");
+  const [camState, setCamState] = useState("idle");
   const [camBlock, setCamBlock] = useState<CameraBlock | null>(null);
   const [sector, setSector] = useState<DirectionDeg | null>(null);
   const [calOpen, setCalOpen] = useState(false);
   const [capturePending, setCapturePending] = useState(false);
   const [retrying, setRetrying] = useState(false);
+  const [preview, setPreview] = useState(0);
+  const [previewMode, setPreviewMode] = useState(p.initialSensorPermission === "unsupported");
+  const [immersive, setImmersive] = useState(false);
+  const [eventOpen, setEventOpen] = useState(false);
   const lastGoodHeading = useRef<number | null>(null);
   const appSheetOpenRef = useRef(p.appSheetOpen);
   appSheetOpenRef.current = p.appSheetOpen;
+  const drag = useRef<{ x: number; y: number; id: number } | null>(null);
 
-  const sensorBlocked = p.initialSensorPermission === "denied" || p.initialSensorPermission === "unsupported";
-  const sensorDenied = p.initialSensorPermission === "denied";
-  const stopped = sensorBlocked || camBlock !== null;
-
-  /* ---------- 感測與方位（移植原版規則） ---------- */
-
-  const heading = useHeading(!stopped && p.initialSensorPermission === "granted", p.settings.northReference);
+  const sensorBlocked = p.initialSensorPermission === "denied";
+  const stopped = sensorBlocked && !previewMode;
+  const heading = useHeading(!stopped && !previewMode && p.initialSensorPermission === "granted", p.settings.northReference);
   const hs = heading.state;
   const declination = p.settings.northReference === "true" ? p.settings.declinationDeg : 0;
   const adjustedHeading = hs.displayHeading !== null ? normalizeDeg(hs.displayHeading + declination) : null;
-
   const sensorLive = adjustedHeading !== null && hs.quality !== "unavailable";
   const trusted = sensorLive && !hs.tiltDegraded && hs.quality !== "uncertain";
   if (sensorLive && !hs.tiltDegraded && adjustedHeading !== null) lastGoodHeading.current = adjustedHeading;
-  const viewHeading = hs.tiltDegraded && lastGoodHeading.current !== null ? lastGoodHeading.current : adjustedHeading;
-
-  const stableSector = useStableSector(viewHeading, hs.tiltDegraded || !sensorLive);
-  const star: StarKey | null = stableSector !== null && p.wheel ? p.wheel[stableSector] : null;
-  const palace = stableSector !== null ? PALACES.find((x) => x.deg === stableSector) ?? null : null;
+  const viewHeading = previewMode ? preview : hs.tiltDegraded && lastGoodHeading.current !== null ? lastGoodHeading.current : adjustedHeading;
+  const stableSector = useStableSector(viewHeading, hs.tiltDegraded || (!sensorLive && !previewMode));
+  const palace = palaceFor(p.chart, stableSector);
+  const assessment = assessmentFor(p.analysis, palace);
   const boundaryDist = viewHeading !== null ? boundaryDistanceDeg(viewHeading) : null;
   const nearBoundary = trusted && boundaryDist !== null && boundaryDist <= BOUNDARY_WARN_DEG;
   const offsetActive = Math.abs(((heading.manualOffsetDeg + 540) % 360) - 180) >= 0.5;
-  const status = floorStatus({ trusted, quality: hs.quality, homeAtCenter: p.settings.homeAtCenter });
-
-  /* ---------- 場景生命週期 ---------- */
-
-  const handleCamError = useCallback(
-    (err: unknown) => {
-      const name = (err as DOMException)?.name ?? "failed";
-      const block: CameraBlock =
-        name === "NotAllowedError"
-          ? "denied"
-          : name === "NotFoundError"
-            ? "missing"
-            : name === "NotReadableError" || name === "AbortError"
-              ? "occupied"
-              : "failed";
-      setCamBlock(block);
-      p.showToast(`相機無法使用（${name}），AR 已暫停；其他功能仍可使用`);
-    },
-    [p.showToast],
-  );
 
   const startCam = useCallback(async () => {
     const scene = sceneRef.current;
-    if (!scene) return;
+    if (!scene || document.hidden) return;
     try {
       setCamState("starting");
       const ok = await scene.startCamera();
       setCamState(ok ? "running" : "idle");
       if (ok) setCamBlock(null);
     } catch (e) {
+      const name = (e as DOMException)?.name ?? "failed";
       setCamState("failed");
-      handleCamError(e);
+      setCamBlock(name === "NotAllowedError" ? "denied" : name === "NotFoundError" ? "missing" : name === "NotReadableError" || name === "AbortError" ? "occupied" : "failed");
+      setPreviewMode(true);
+      p.showToast("無法開啟實景相機，已切換互動預覽；可點「開啟實景」重試");
     }
-  }, [handleCamError]);
+  }, [p.showToast]);
 
   useEffect(() => {
     const host = hostRef.current;
     if (!host || stopped) return;
-    const scene = new VRScene(host, {
-      onTapSector: (deg) => {
-        if (!appSheetOpenRef.current) setSector(deg);
-      },
-    });
-    scene.cam.onEnded = () => {
-      setCamState("ended");
-      p.showToast("相機畫面中斷（可能被其他 App 使用）。點狀態列的「相機中斷」重新開啟");
-    };
+    const scene = new VRScene(host, { onTapSector: (deg) => { if (!appSheetOpenRef.current) setSector(deg); } });
+    scene.cam.onEnded = () => { setCamState("ended"); p.showToast("相機畫面中斷，可點上方狀態重新開啟"); };
     sceneRef.current = scene;
     scene.start();
-    void startCam();
-    return () => {
-      scene.dispose();
-      sceneRef.current = null;
-    };
-    // 進入／離開「AR 暫停」時重建場景（AR 與停止畫面是不同的 DOM 節點）
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stopped]);
-
-  // 每次 render 把最新方位與設定送進場景（成本低）
-  // 調暗只在方位資料真的不可靠時：朝下看圓心時感測引擎會標「朝向不穩」，但盤面方向仍可信，不調暗
-  const sceneDim = !sensorLive || (hs.quality === "uncertain" && !hs.tiltDegraded);
+    return () => { scene.dispose(); sceneRef.current = null; };
+  }, [stopped, p.showToast]);
   useEffect(() => {
-    sceneRef.current?.setInput({
-      heading: viewHeading,
-      dim: sceneDim,
-      wheel: p.wheel,
-      fovLongDeg: p.settings.fovLongDeg,
-      selectedSector: sector,
-    });
+    const scene = sceneRef.current;
+    if (!scene || stopped) return;
+    if (previewMode) { scene.stopCamera(); setCamState("idle"); }
+    else void startCam();
+  }, [previewMode, stopped, startCam]);
+  useEffect(() => {
+    sceneRef.current?.setInput({ heading: previewMode ? null : viewHeading, dim: !previewMode && (!sensorLive || (hs.quality === "uncertain" && !hs.tiltDegraded)), chart: p.chart, analysis: p.analysis, fovLongDeg: p.settings.fovLongDeg, preview: previewMode, selectedSector: sector });
   });
-
-  // 頁面進背景：關鏡頭＋暫停繪製；回前景：重開
   useEffect(() => {
     const onVis = () => {
       const scene = sceneRef.current;
       if (!scene) return;
-      if (document.hidden) {
-        scene.pause();
-        scene.stopCamera();
-        setCamState("idle");
-      } else if (!stopped) {
-        void startCam();
+      if (document.hidden) { scene.pause(); scene.stopCamera(); setCamState("idle"); }
+      else if (!stopped) {
         scene.start();
+        if (!previewMode) void startCam();
       }
     };
     document.addEventListener("visibilitychange", onVis);
     return () => document.removeEventListener("visibilitychange", onVis);
-  }, [stopped, startCam]);
-
-  // 量測時保持螢幕不休眠
-  useEffect(() => {
-    if (stopped || !("wakeLock" in navigator)) return;
-    let sentinel: WakeLockSentinel | null = null;
-    let cancelled = false;
-    const acquire = async () => {
-      try {
-        const s = await navigator.wakeLock.request("screen");
-        if (cancelled) void s.release();
-        else sentinel = s;
-      } catch {
-        /* 不支援或被拒絕：略過 */
-      }
-    };
-    void acquire();
-    const onVis = () => {
-      if (!document.hidden) void acquire();
-    };
-    document.addEventListener("visibilitychange", onVis);
-    return () => {
-      cancelled = true;
-      document.removeEventListener("visibilitychange", onVis);
-      void sentinel?.release();
-    };
-  }, [stopped]);
-
-  /* ---------- 扇區資訊卡（一次一張；返回鍵先關卡） ---------- */
+  }, [stopped, previewMode, startCam]);
 
   useEffect(() => {
     if (sector === null) return;
-    history.pushState({ bazigfunar: "sector" }, "");
+    history.pushState({ qimenar: "sector" }, "");
     const onPop = () => setSector(null);
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, [sector]);
-
+  useEffect(() => { if (p.appSheetOpen && sector !== null) setSector(null); }, [p.appSheetOpen, sector]);
   useEffect(() => {
-    if (p.appSheetOpen && sector !== null) setSector(null);
-  }, [p.appSheetOpen, sector]);
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setSector(null);
-        setCalOpen(false);
-      }
-    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { setSector(null); setCalOpen(false); setImmersive(false); } };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
-
   const closeSector = useCallback(() => {
     setSector(null);
-    if (history.state?.bazigfunar === "sector") history.back();
+    if (history.state?.qimenar === "sector") history.back();
   }, []);
-
-  /* ---------- 快門：一次產生原始＋AR 合成兩張照片 ---------- */
 
   const capture = useCallback(async () => {
     const scene = sceneRef.current;
     if (!scene || capturePending) return;
-    const frame = scene.captureFrame();
+    // 相機未就緒（桌機預覽）時以暗色底替代實景，仍輸出完整奇門盤合成照
+    let frame = scene.captureFrame();
     if (!frame) {
-      p.showToast("相機尚未就緒，無法拍照");
-      return;
+      frame = document.createElement("canvas");
+      frame.width = 1080; frame.height = 1620;
+      const fc = frame.getContext("2d");
+      if (fc) {
+        const g = fc.createLinearGradient(0, 0, 0, frame.height);
+        g.addColorStop(0, "#0d2033"); g.addColorStop(0.55, "#071426"); g.addColorStop(1, "#030a16");
+        fc.fillStyle = g; fc.fillRect(0, 0, frame.width, frame.height);
+      }
     }
     setCapturePending(true);
     try {
-      const overlay = scene.captureState();
+      // 預覽無相機時以深藍底合成；保存的 raw 標記為預覽，不冒充真實攝影
+      const isSyntheticPreview = scene.cam.state !== "running";
       const now = new Date();
-      const good = star !== null && isGoodStar(star);
+      const good = assessment?.favorability === "favorable";
       const info = {
-        headline:
-          p.person && p.mingGua && p.kuaInfo
-            ? `${p.person.name}｜${kuaTitle(p.mingGua.kua)}（${p.kuaInfo.group === "east4" ? "東四命" : "西四命"}）`
-            : "BaziGFun AR｜實景記錄",
-        main:
-          star && palace && viewHeading !== null
-            ? `${Math.round(viewHeading) % 360}° ${palace.branch}　${STARS[star].name}（${good ? "吉方" : "凶方"}）`
-            : "方位未確認（無可信感測資料）",
-        meta: `${now.toLocaleString()}｜${p.settings.northReference === "true" ? `真北（磁偏角 ${signedOffset(p.settings.declinationDeg)}）` : "磁北"}｜${hs.semantic ? "感測" : "無感測"}${hs.quality !== "valid" ? "｜可信度：弱" : ""}`,
-        warn:
-          nearBoundary && boundaryDist !== null
-            ? `接近方位交界（距邊界 ${boundaryDist.toFixed(1)}°），吉凶可能跳動`
-            : undefined,
-        tone: (star ? (good ? "good" : "bad") : "none") as "good" | "bad" | "none",
+        headline: `奇門遁甲 AR｜${p.chart.term}・${p.chart.dun === "yang" ? "陽" : "陰"}遁${p.chart.ju}局${isSyntheticPreview ? "・互動預覽" : ""}`,
+        main: palace && viewHeading !== null ? `${Math.round(viewHeading) % 360}° ${DIRECTION_LABEL[stableSector!]}　${primaryName(palace)}（${TONE_TEXT[assessment!.favorability]}）` : "方位未確認",
+        meta: `${formatChartTime(p.chart.input.instantMs, p.settings.timezone)}｜${p.chart.pillars.day}日 ${p.chart.pillars.hour}時｜${p.settings.northReference === "true" ? "真北" : "磁北"}`,
+        warn: nearBoundary && boundaryDist !== null ? `接近方位交界（距邊界 ${boundaryDist.toFixed(1)}°）` : undefined,
+        tone: (assessment ? good ? "good" : assessment.favorability === "caution" ? "bad" : "none" : "none") as "good" | "bad" | "none",
       };
-
-      const pair = await capturePair(frame, overlay, info);
-      const rawId = uuid();
-      const arId = uuid();
-      try {
-        await putPhoto(rawId, pair.raw, "image/jpeg", "raw");
-        await putPhoto(arId, pair.ar, "image/jpeg", "ar");
-      } catch (e) {
-        p.showToast(
-          (e as DOMException)?.name === "QuotaExceededError" ? "儲存空間不足，照片未能保存" : "照片儲存失敗",
-        );
-        return;
-      }
-      await putRecord(
-        makeCaptureRecord({
-          id: uuid(),
-          rawId,
-          arId,
-          personId: p.person?.id ?? "",
-          now,
-          title: star && palace ? `${palace.branch}・${STARS[star].name}` : "實景照片",
-          azimuthRaw: hs.rawHeading,
-          azimuthDisplay: viewHeading !== null ? Math.round(viewHeading * 10) / 10 : null,
-          source: hs.displayHeading !== null ? "sensor" : "none",
-          northReference: p.settings.northReference,
-          palace: palace?.name ?? "—",
-          star: star ?? "",
-          quality: hs.quality,
-          nearBoundary,
-          stickerCount: 0,
-          detectionState: detectionStateOf(status, hs.displayHeading !== null),
-        }),
-      );
+      const pair = await capturePair(frame, scene.captureState(), info);
+      const rawId = uuid(); const arId = uuid();
+      await putPhoto(rawId, pair.raw, "image/jpeg", "raw");
+      await putPhoto(arId, pair.ar, "image/jpeg", "ar");
+      await putRecord(makeCaptureRecord({
+        id: uuid(), rawId, arId, personId: p.person?.id ?? null, now,
+        title: palace ? `${DIRECTION_LABEL[stableSector!]}・${primaryName(palace)}` : "奇門實景",
+        azimuthRaw: hs.rawHeading, azimuthDisplay: viewHeading !== null ? Math.round(viewHeading * 10) / 10 : null,
+        source: isSyntheticPreview ? "manual" : hs.displayHeading !== null ? "sensor" : "none",
+        northReference: p.settings.northReference, palace: palace ? `${palace.id}宮` : "—", star: palace?.door ?? "",
+        quality: previewMode ? "valid" : hs.quality, nearBoundary, stickerCount: 0, detectionState: "heading-ref",
+        chart: { instant: new Date(p.chart.input.instantMs).toISOString(), hash: p.chart.hash, profile: "hour-zhuan-chaibu-v1@1.0.0", dun: p.chart.dun, ju: p.chart.ju, term: p.chart.term, pillars: p.chart.pillars, event: p.analysis.event },
+      }));
       p.onCaptureSaved();
-      // 拍照後自動下載 AR 合成照（紀錄已保存；下載失敗不影響紀錄）
-      let downloaded = false;
-      if (p.settings.autoDownload) {
-        try {
-          downloadBlob(photoFileName(now, "ar"), pair.ar);
-          downloaded = true;
-        } catch {
-          /* 瀏覽器擋下載時略過，照片仍在「紀錄」可分享 */
-        }
-      }
-      p.showToast(downloaded ? "已拍照並下載（原始實景＋AR 合成已存入紀錄）" : "已拍照並記錄（原始實景＋AR 合成）");
-    } catch (e) {
-      p.showToast(`拍照失敗：${(e as Error).message}`);
-    } finally {
-      setCapturePending(false);
-    }
-  }, [capturePending, star, palace, viewHeading, nearBoundary, boundaryDist, hs, status, p]);
+      if (p.settings.autoDownload) downloadBlob(photoFileName(now, "ar"), pair.ar);
+      p.showToast(isSyntheticPreview ? "已保存奇門盤預覽與盤局紀錄（非實景照片）" : "已保存原始實景與奇門 AR 合成照");
+    } catch (e) { p.showToast(`拍照失敗：${(e as Error).message}`); }
+    finally { setCapturePending(false); }
+  }, [capturePending, assessment, palace, viewHeading, stableSector, nearBoundary, boundaryDist, hs, p]);
 
-  /* ---------- 停止畫面（決策 20A） ---------- */
-
-  if (stopped) {
-    const reasons: ARStopReasons = {
-      sensor: sensorDenied ? "denied" : p.initialSensorPermission === "unsupported" ? "unsupported" : undefined,
-      camera: camBlock ?? undefined,
-    };
-    return (
-      <div key="stopped" className="scene scene-stopped">
-        <ARStopped
-          reasons={reasons}
-          retrying={retrying}
-          onRetryCamera={() => {
-            // 解除暫停後，場景 effect 會重建並重新啟動相機
-            setCamBlock(null);
-          }}
-          onRetrySensor={async () => {
-            setRetrying(true);
-            try {
-              const res = await requestOrientationPermission();
-              if (res === "granted") window.location.reload();
-            } finally {
-              setRetrying(false);
-            }
-          }}
-          openSheet={p.openSheet}
-        />
-      </div>
-    );
-  }
-
-  /* ---------- HUD 文案 ---------- */
+  if (stopped) return <div className="scene scene-stopped"><ARStopped reasons={{ sensor: "denied", camera: camBlock ?? undefined }} retrying={retrying} onRetryCamera={() => setCamBlock(null)} onRetrySensor={async () => { setRetrying(true); try { if (await requestOrientationPermission() === "granted") window.location.reload(); } finally { setRetrying(false); } }} openSheet={p.openSheet} onPreview={() => setPreviewMode(true)} /></div>;
 
   const camRunning = camState === "running";
-  const sensorChip = (() => {
-    if (hs.tiltDegraded) return { text: "朝向不穩", tone: "" };
-    if (hs.semantic === "relative-euler") return { text: "需校正", tone: "warn" };
-    if (hs.quality === "unavailable") return { text: "無感測", tone: "bad" };
-    if (hs.quality === "uncertain") return { text: "感測弱", tone: "warn" };
-    return { text: "感測✓", tone: "good" };
-  })();
+  const selPalace = palaceFor(p.chart, sector);
+  const selAssessment = assessmentFor(p.analysis, selPalace);
+  const eventProfile = EVENT_PROFILES.find((e) => e.id === p.settings.event)!;
+  const sensorText = previewMode ? "預覽模式" : hs.tiltDegraded ? "朝向不穩" : hs.semantic === "relative-euler" ? "需校正" : hs.quality === "unavailable" ? "等待感測" : hs.quality === "uncertain" ? "感測弱" : "方位已連線";
+  const direction = stableSector !== null ? DIRECTION_LABEL[stableSector] : "—";
+  const hint = !previewMode && !sensorLive ? "轉動手機以啟動方位感測；或切換預覽模式拖曳環視。" : "";
 
-  const hint = hs.tiltDegraded
-    ? "朝下看時方位數字暫停更新，盤面照常；拿正手機即可恢復。"
-    : !sensorLive
-      ? "等待方向感測資料…請拿起手機，輕輕轉動一下。"
-      : hs.semantic === "relative-euler"
-        ? "此裝置只提供相對方位，盤面已調暗。請按「校正」對準已知方位。"
-        : hs.quality === "uncertain"
-          ? "感測精度不足，盤面已調暗。請遠離金屬與電器後按「校正」。"
-          : "";
-
-  const selStar = sector !== null && p.wheel ? p.wheel[sector] : null;
-  const selPalace = sector !== null ? PALACES.find((x) => x.deg === sector) ?? null : null;
-
-  return (
-    <div key="ar" className="scene" ref={hostRef}>
-      <div className="scene-media" />
-      <div className="scene-tint" />
-      <div className="scene-haze" />
-      <div className="scene-vignette" />
-      <div className="scene-scrim top" />
-      <div className="scene-scrim bottom" />
-
-      <header className="ar-top">
-        <button className="person-pill" onClick={() => p.openSheet("persons")} aria-label="人物切換">
-          <span className="person-pill-name">{p.person?.name ?? "建立人物"}</span>
-          <span className="person-pill-kua">
-            {p.mingGua
-              ? `${KUA_TABLE[p.mingGua.kua].name}・${KUA_TABLE[p.mingGua.kua].group === "east4" ? "東四" : "西四"}命`
-              : "—"}
-          </span>
-        </button>
-
-        <div className="heading-hud">
-          <div className="heading-hud-main">
-            <span className="heading-deg">{viewHeading !== null ? `${Math.round(viewHeading) % 360}°` : "—"}</span>
-            <span className="heading-dir">{palace?.branch ?? "—"}</span>
-          </div>
-          <div className="heading-hud-sub">
-            {hs.tiltDegraded
-              ? "方位已凍結"
-              : hs.semantic === "relative-euler"
-                ? "相對方位・需校正"
-                : p.settings.northReference === "true"
-                  ? "真北"
-                  : "磁北"}
-            {offsetActive && <span>｜偏移 {signedOffset(heading.manualOffsetDeg)}</span>}
-          </div>
-        </div>
-
-        <button className="icon-btn top-gear" aria-label="設定" onClick={() => p.openSheet("settings")}>
-          <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <circle cx="12" cy="12" r="3.2" />
-            <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06-2.83 2.83-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.56V21h-4v-.04A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06-2.83-2.83.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1H3v-4h.04A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06 2.83-2.83.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.56V3h4v.04A1.7 1.7 0 0 0 15 4.6a1.7 1.7 0 0 0 1.87-.34l.06-.06 2.83 2.83-.06.06A1.7 1.7 0 0 0 19.4 9a1.7 1.7 0 0 0 1.56 1H21v4h-.04A1.7 1.7 0 0 0 19.4 15z" />
-          </svg>
-        </button>
-      </header>
-
-      <div className="status-chips">
-        <span className={`chip ${sensorChip.tone}`}>{sensorChip.text}</span>
-        <button
-          className={`chip chip-btn ${camRunning ? "good" : "warn"}`}
-          onClick={() => void startCam()}
-          title="點此重新啟動後置相機"
-        >
-          {camRunning
-            ? "相機✓"
-            : camState === "ended"
-              ? "相機中斷"
-              : camState === "failed"
-                ? "相機失敗"
-                : "相機啟動中…"}
-        </button>
-        <button className={`chip chip-btn ${offsetActive ? "warn" : ""}`} onClick={() => setCalOpen(true)}>
-          校正
-        </button>
+  return <div key="ar" className={`scene ${camRunning ? "has-video" : ""} ${immersive ? "is-immersive" : ""}`} ref={hostRef}>
+    <div className="scene-media" />
+    <div className="scene-tint" /><div className="scene-haze" /><div className="scene-vignette" />
+    <div className="scene-scrim top" /><div className="scene-scrim bottom" />
+    <div className="scene-grain" />
+    <header className="ar-top">
+      <button className="brand-lockup" onClick={() => p.openSheet("settings")} aria-label="奇門設定">
+        <span className="brand-sigil"><i>奇</i></span><span><b>奇門遁甲</b><small>QIMEN · AR</small></span>
+      </button>
+      <div className="heading-hud">
+        <div className="heading-hud-main"><span className="heading-deg">{viewHeading !== null ? `${Math.round(viewHeading) % 360}°` : "—"}</span><span className="heading-dir">{direction}</span></div>
+        <div className="heading-hud-sub">{previewMode ? "手動環視" : hs.tiltDegraded ? "方位已凍結" : p.settings.northReference === "true" ? "真北" : "磁北"}{offsetActive && ` · ${signedOffset(heading.manualOffsetDeg)}`}</div>
       </div>
-
-      {(hint || nearBoundary) && (
-        <div className="ar-desc">
-          {nearBoundary && !hint && (
-            <div className="ar-warn">接近方位交界（距邊界 {boundaryDist!.toFixed(1)}°），吉凶可能跳動。</div>
-          )}
-          {hint}
-        </div>
-      )}
-
-      {p.initialSensorPermission === "prompt" && (
-        <div className="sensor-prompt glass glass-strong">
-          <b>需要方向感測</b>
-          <p>手機需要你點一下才能啟用「動作與方向」，腳下的八宅盤才會跟著方位轉動。</p>
-          <button className="btn primary" onClick={() => void p.requestSensor()}>啟用方向感測</button>
-        </div>
-      )}
-
-      <footer className="ar-bottom">
-        <button className="ar-round" onClick={() => p.openSheet("persons")} aria-label="人物">
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true">
-            <circle cx="12" cy="8" r="3.5" />
-            <path d="M5 20c0-3.6 3.1-6 7-6s7 2.4 7 6" />
-          </svg>
-          <span>人物</span>
-        </button>
-
-        <button
-          className={`shutter ${capturePending ? "is-busy" : ""}`}
-          onClick={() => void capture()}
-          disabled={!camRunning || capturePending}
-          aria-label="拍照（原始＋AR 合成）"
-        >
-          <span className="shutter-ring">
-            <span className="shutter-core" />
-          </span>
-          <span className="shutter-label">{capturePending ? "處理中…" : "拍照"}</span>
-        </button>
-
-        <button className="ar-round" onClick={() => p.openSheet("analysis")} aria-label="命卦方位">
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true">
-            <circle cx="12" cy="12" r="8.5" />
-            <path d="M12 3.5v17M3.5 12h17M6 6l12 12M18 6L6 18" />
-          </svg>
-          <span>命卦</span>
-        </button>
-      </footer>
-
-      {/* 扇區資訊卡：傳統解讀＋方位依據＋佈局參考（規格 9） */}
-      <BottomSheet
-        key={sector ?? "none"}
-        open={sector !== null && selStar !== null}
-        onClose={closeSector}
-        title={selStar && selPalace ? `${STARS[selStar].name}・${selPalace.branch}方` : "方位資訊"}
-        subtitle={
-          sector !== null ? `${Math.round(normalizeDeg(sector - 22.5))}°–${Math.round(normalizeDeg(sector + 22.5))}° 扇區` : undefined
-        }
-      >
-        {selStar && selPalace && (
-          <div className="track-detail">
-            <div className="track-status-line">
-              <span className={`status-badge status-${status === "home-center" ? "confirmed-home" : status}`}>
-                {floorStatusText(status)}
-              </span>
-              <span className="track-confidence">{STAR_SHORT[selStar]}</span>
-            </div>
-            <p className="track-lead serif">{STARS[selStar].name}</p>
-            <p className="track-desc">{STAR_DESC[selStar]}</p>
-            <div className="track-grid">
-              <div><span>方位</span><b>{selPalace.branch}方（{selPalace.name}）</b></div>
-              <div><span>吉凶</span><b>{isGoodStar(selStar) ? "吉方" : "凶方"}</b></div>
-              <div><span>角度範圍</span><b>{Math.round(normalizeDeg(sector! - 22.5))}°–{Math.round(normalizeDeg(sector! + 22.5))}°</b></div>
-              <div><span>依據</span><b>{status === "home-center" ? "住宅中心＋感測" : status === "heading-ref" ? "目前位置＋感測" : "資料不足"}</b></div>
-            </div>
-            <h3>方位依據</h3>
-            <p className="track-note">
-              {status === "home-center"
-                ? "你已確認站在住宅中心附近，且方向感測良好；此扇區為以住宅中心為圓心換算出的方位。"
-                : status === "heading-ref"
-                  ? "此盤以你所站位置為圓心，依手機方位換算。它是朝向參考，不代表整戶住宅的正式宮位判定。"
-                  : "目前方位資料不夠可靠（感測弱、相對方位或朝向不穩），盤面已調暗；請先校正。"}
-            </p>
-            <h3>佈局參考</h3>
-            <p className="track-note">{STAR_LAYOUT[selStar]}</p>
-            <p className="track-note">吉凶為傳統文化參考，非科學驗證的因果事實。</p>
-            <div className="track-actions">
-              <button className="btn primary" onClick={() => { closeSector(); setCalOpen(true); }}>校正方位</button>
-              <button className="btn" onClick={closeSector}>關閉</button>
-            </div>
-          </div>
-        )}
-      </BottomSheet>
-
-      <CalibrationModal
-        open={calOpen}
-        onClose={() => setCalOpen(false)}
-        calibrateTo={heading.calibrateTo}
-        manualOffsetDeg={heading.manualOffsetDeg}
-        tiltDegraded={hs.tiltDegraded}
-        onReset={() => heading.setManualOffsetDeg(0)}
-        showToast={p.showToast}
-      />
-
-      <div className="visually-hidden" role="status" aria-live="polite">
-        {trusted && star && palace ? `${palace.branch}方 ${STARS[star].name} ${isGoodStar(star) ? "吉方" : "凶方"}` : ""}
-      </div>
+      <button className="icon-btn top-gear" aria-label="切換沉浸顯示" onClick={() => setImmersive(!immersive)}><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5"><path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5" /></svg></button>
+    </header>
+    <div className="chart-ribbon">
+      <span className="chart-live"><i />{p.chart.term}</span><b>{p.chart.dun === "yang" ? "陽遁" : "陰遁"} <em>{p.chart.ju}</em> 局</b><span className="chart-yuan">{p.chart.yuan === "upper" ? "上元" : p.chart.yuan === "middle" ? "中元" : "下元"}</span>
+      <span className="chart-pillars">{p.chart.pillars.day} 日　{p.chart.pillars.hour} 時</span>
     </div>
-  );
+    <div className="status-chips">
+      <button className={`chip chip-btn ${previewMode || hs.quality === "valid" ? "good" : "warn"}`} onClick={() => setPreviewMode(!previewMode)}>{sensorText}</button>
+      <button className={`chip chip-btn ${camRunning ? "good" : ""}`} onClick={() => { setPreviewMode(false); void startCam(); }}>{camRunning ? "實景" : "開啟實景"}</button>
+      <button className="chip chip-btn" onClick={() => setCalOpen(true)}>校正</button>
+    </div>
+    {hint && <div className="ar-desc">{hint}</div>}
+    {p.initialSensorPermission === "prompt" && !previewMode && <div className="sensor-prompt glass glass-strong"><span className="eyebrow">SPATIAL AWARENESS</span><b>啟動你的時空座標</b><p>允許「動作與方向」，讓奇門盤隨手機真實轉動。</p><button className="btn primary" onClick={() => void p.requestSensor()}>啟用方向感測</button><button className="text-btn" onClick={() => setPreviewMode(true)}>先以預覽模式探索</button></div>}
+    {previewMode && <div className="preview-hint">拖曳環視 · 點擊宮位解讀</div>}
+    <div className="focus-reticle" aria-hidden="true"><i /><i /><i /><i /></div>
+    <div className={`event-dock ${eventOpen ? "is-open" : ""}`} aria-label="事件取用神">
+      <button className="event-current" onClick={() => setEventOpen(!eventOpen)} aria-expanded={eventOpen}><i />{eventProfile.label}<span>{eventOpen ? "×" : "⌄"}</span></button>
+      {eventOpen && <div className="event-options">{EVENT_PROFILES.map((e) => <button key={e.id} className={p.settings.event === e.id ? "on" : ""} onClick={() => { p.updateSettings({ event: e.id }); setEventOpen(false); }}>{e.label}</button>)}</div>}
+    </div>
+    <div className="direction-readout">
+      <span className="readout-label">正對方位 · {direction}{palace ? ` ${palace.id}宮` : ""}</span>
+      <div className="readout-main"><b>{palace ? primaryName(palace) : "等待方位"}</b><i className={`tone-${assessment?.favorability ?? "unknown"}`}>{assessment ? TONE_LABEL[assessment.favorability] : "—"}</i></div>
+      <div className="readout-meta">{palace ? `${palace.stars.join("・")}　${palace.deity ?? ""}　天 ${palace.heavenStems.join("")} / 地 ${palace.earthStems.join("")}` : "轉動裝置，讓宮位顯影"}</div>
+      {palace && <button className="readout-more" onClick={() => setSector(stableSector)} aria-label="查看宮位解讀">宮位解讀 <span>↗</span></button>}
+    </div>
+    <footer className="ar-bottom">
+      <button className="ar-round" onClick={() => p.openSheet("records")} aria-label="紀錄"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5"><rect x="3" y="4" width="18" height="17" rx="3" /><circle cx="9" cy="10" r="2" /><path d="m3 18 5-4 4 3 4-5 5 6" /></svg><span>紀錄</span></button>
+      <button className={`shutter ${capturePending ? "is-busy" : ""}`} onClick={() => void capture()} disabled={capturePending} aria-label="拍照"><span className="shutter-ring"><span className="shutter-core"><i /></span></span><span className="shutter-label">{capturePending ? "顯影中" : "留影"}</span></button>
+      <button className="ar-round" onClick={() => p.openSheet("analysis")} aria-label="九宮分析"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5"><rect x="3" y="3" width="18" height="18" rx="2" /><path d="M9 3v18M15 3v18M3 9h18M3 15h18" /></svg><span>九宮</span></button>
+    </footer>
+    <BottomSheet key={sector ?? "none"} open={sector !== null && selPalace !== null} onClose={closeSector} title={selPalace && sector !== null ? `${DIRECTION_LABEL[sector]}・${PALACES.find((x) => x.deg === sector)?.name ?? ""}${selPalace.id}宮` : "宮位資訊"} subtitle={selAssessment ? `${eventProfile.label} · ${TONE_TEXT[selAssessment.favorability]}` : undefined}>
+      {selPalace && selAssessment && <div className="track-detail palace-detail">
+        <div className="palace-hero"><span className={`tone-${selAssessment.favorability}`}>{TONE_LABEL[selAssessment.favorability]}</span><h3>{primaryName(selPalace)}</h3><small>{selPalace.deity}</small></div>
+        <p className="track-desc">{DOOR_MEANING[selPalace.door ?? ""] ?? "中宮統合之象。"}</p>
+        <div className="track-grid"><div><span>九星</span><b>{selPalace.stars.join("、")}</b></div><div><span>八神</span><b>{selPalace.deity ?? "—"}</b></div><div><span>天盤干</span><b>{selPalace.heavenStems.join("、")}</b></div><div><span>地盤干</span><b>{selPalace.earthStems.join("、")}</b></div></div>
+        <h3>取用神與象意</h3>
+        <ul className="reason-list">{selAssessment.reasons.map((r) => <li key={r}>{r}</li>)}</ul>
+        {selPalace.markers.length > 0 && <div className="palace-markers">{selPalace.markers.map((m) => <span key={m}>{m}</span>)}</div>}
+        <p className="track-note">{selPalace.stars.map((s) => `${s}：${STAR_MEANING[s] ?? "傳統星意"}`).join("；")}。此為傳統文化參考，不是結果預測。</p>
+        <div className="track-actions"><button className="btn primary" onClick={() => { closeSector(); setCalOpen(true); }}>校正方位</button><button className="btn" onClick={closeSector}>關閉</button></div>
+      </div>}
+    </BottomSheet>
+    <CalibrationModal open={calOpen} onClose={() => setCalOpen(false)} calibrateTo={heading.calibrateTo} manualOffsetDeg={heading.manualOffsetDeg} tiltDegraded={hs.tiltDegraded} onReset={() => heading.setManualOffsetDeg(0)} showToast={p.showToast} />
+    <div className="preview-drag-layer" aria-hidden="true" onPointerDown={(e) => { if (!previewMode) return; drag.current = { x: e.clientX, y: e.clientY, id: e.pointerId }; e.currentTarget.setPointerCapture(e.pointerId); }} onPointerMove={(e) => { const d = drag.current; if (!d || d.id !== e.pointerId) return; const dx = e.clientX - d.x; const dy = e.clientY - d.y; if (Math.abs(dx) + Math.abs(dy) < 2) return; drag.current = { x: e.clientX, y: e.clientY, id: e.pointerId }; sceneRef.current?.previewBy(-dx * 0.18, dy * 0.12); setPreview((v) => normalizeDeg(v - dx * 0.18)); }} onPointerUp={(e) => { const d = drag.current; drag.current = null; if (d && Math.hypot(e.clientX - d.x, e.clientY - d.y) < 8) { const hit = sceneRef.current?.hitTest(e.clientX, e.clientY); if (hit !== null && hit !== undefined) setSector(hit); } }} onPointerCancel={() => { drag.current = null; }} />
+    <div className="visually-hidden" role="status">{palace && assessment ? `${direction} ${primaryName(palace)} ${TONE_TEXT[assessment.favorability]}` : ""}</div>
+  </div>;
 }

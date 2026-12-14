@@ -16,13 +16,13 @@ if (!ttf) {
 
 // 這些檔案裡出現的中文字都可能被畫到盤面上
 const sources = [
-  "src/app/starText.ts",
+  "src/app/qimenView.ts",
+  "src/domain/qimen/tables.ts",
   "src/domain/bazhai/bazhai.ts",
-  "src/domain/bazhai/mingGua.ts",
   "src/vr/rings.ts",
   "src/vr/render.ts",
 ];
-const set = new Set("吉凶北東南西方");
+const set = new Set("吉凶北東南西方天地陰陽宜慎平參宮坎艮震巽離坤兌開休生傷杜景死驚蓬芮沖輔禽心柱任英值符螣蛇太六合白虎玄武九地戊己庚辛壬癸丁丙乙甲子丑寅卯辰巳午未申酉戌亥");
 for (const f of sources) {
   for (const ch of readFileSync(f, "utf8")) if (/[\u3400-\u9fff]/.test(ch)) set.add(ch);
 }

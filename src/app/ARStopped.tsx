@@ -48,6 +48,7 @@ export function ARStopped({
   reasons,
   onRetryCamera,
   onRetrySensor,
+  onPreview,
   openSheet,
   retrying,
 }: {
@@ -55,6 +56,7 @@ export function ARStopped({
   onRetryCamera: () => void;
   onRetrySensor: () => Promise<void>;
   openSheet: (kind: SheetKind) => void;
+  onPreview: () => void;
   retrying: boolean;
 }) {
   const sensor = reasons.sensor ? SENSOR_TEXT[reasons.sensor] : null;
@@ -95,9 +97,9 @@ export function ARStopped({
       )}
 
       <div className="ar-stop-actions">
-        <button className="btn" onClick={() => openSheet("persons")}>人物</button>
+        <button className="btn primary" onClick={onPreview}>以互動預覽探索羅盤</button>
         <button className="btn" onClick={() => openSheet("records")}>紀錄</button>
-        <button className="btn" onClick={() => openSheet("analysis")}>命卦方位</button>
+        <button className="btn" onClick={() => openSheet("analysis")}>九宮分析</button>
         <button className="btn" onClick={() => openSheet("manual")}>手動方位工具</button>
         <button className="btn" onClick={() => openSheet("settings")}>設定</button>
       </div>

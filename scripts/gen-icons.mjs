@@ -58,13 +58,13 @@ function writePNG(path, width, height, rgba) {
 }
 
 // ---------- 圖案繪製 ----------
-const CREAM = [246, 241, 231];
-const GOLD = [176, 141, 79];
-const LINE = [201, 185, 143];
-const GOOD = [122, 154, 109];
-const BAD = [181, 106, 92];
-const INK = [61, 52, 35];
-const DARK = [22, 17, 10];
+const CREAM = [220, 241, 250];
+const GOLD = [125, 192, 222];
+const LINE = [71, 130, 162];
+const GOOD = [54, 145, 194];
+const BAD = [103, 88, 190];
+const INK = [6, 18, 34];
+const DARK = [3, 10, 22];
 
 const lerp = (a, b, t) => a + (b - a) * t;
 function blend(c1, c2, t) {

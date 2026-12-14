@@ -59,14 +59,18 @@ export function createCameraManager(): CameraManager {
         return false;
       }
       stream = s;
-      s.getVideoTracks().forEach((t) =>
+      s.getVideoTracks().forEach((t) => {
+        let intentionallyStopped = false;
         t.addEventListener("ended", () => {
-          if (stream !== s) return; // 已被我們自己換掉或關閉的舊串流
+          if (intentionallyStopped) return; // 主動關鏡：即使 ended 先抵達也不是意外中斷
           release();
           state = "ended";
           api.onEnded?.();
-        }),
-      );
+        });
+        // 手機瀏覽器停軌時可能先觸發 ended，必須在停止前標記，避免誤報「相機中斷」。
+        const stopTrack = t.stop.bind(t);
+        t.stop = () => { intentionallyStopped = true; stopTrack(); };
+      });
       video.srcObject = s;
       await video.play();
       if (myGen !== generation) return false;
